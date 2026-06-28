@@ -1,0 +1,19 @@
+{
+    "files.associations": {
+        "timerdelay.h": "c",
+        "dsp2833x_ecan.h": "c",
+        "canil.h": "c",
+        "mcuinit.h": "c",
+        "dsp28x_project.h": "c",
+        "foc.h": "c",
+        "mdl_ism.h": "c",
+        "mdl_hw_timer_task.h": "c",
+        "*.txt": "c",
+        "cfg_mdl_temp.h": "c",
+        "mdl_sw_timer_task.h": "c",
+        "data_types.h": "c",
+        "boardinterface.h": "c",
+        "cdd_faultdiag.h": "c",
+        "schm_motorctrl.h": "c"
+    }
+}

@@ -1,0 +1,130 @@
+﻿/*********************************************************************************************************
+ * @file    mdl_ism.c
+ * @authors
+ * @brief   Inverter State Machine (ISM) 逆变器状态机源文件
+ * @details 本模块实现了逆变器状态机（ISM），负责管理电机控制器的整体运行状态。
+ *          状态机包含以下状态：
+ *            START    -> 上电后默认状态，等待系统自检通过
+ *            WAIT     -> 等待电流校准和电容预充电完成
+ *            READY    -> 就绪状态，等待使能指令
+ *            SETUP    -> 处理离线请求（XCP、BootLoader、角度校准等）
+ *            RUN      -> 逆变器运行状态，执行FOC控制
+ *            LOCKOUT  -> 锁止状态，检测到方向突变时进入
+ *            DISCHARGE-> 电容放电状态
+ *            SHUT_DOWN-> 逆变器关闭，切断所有电源
+ *            FAULT    -> 故障状态，停止FOC并等待故障清除
+ *
+ *          同时包含KL15下电管理、斜坡函数（Ramp）、扭矩/速度/电流的步进控制等功能。
+ ************************************************************************************************************/
+
+/*************************************************************************************************************
+ *                                  INCLUDE FILES                                                            *
+ *************************************************************************************************************/
+#include "boardinterface.h"        // 板级接口
+
+#include "mdl_ism.h"               // ISM模块头文件
+#include "foc.h"                   // FOC磁场定向控制接口
+#include "utils.h"                 // 工具函数
+#include "function.h"              // 通用功能函数
+#include "drive_motor_ctrl.h"      // 驱动电机控制
+#include <string.h>                // 标准字符串库
+#include "cfg_motor.h"             // 电机配置参数
+#include "mdl_errorCtrl.h"         // 错误控制模块
+#include "mdl_test.h"              // 测试模块
+#include "mdl_angle_calspdloop.h"  // 角度校准速度环
+#include "mdl_anti_slide_slope.h"  // 防滑坡模块
+#include "timerDelay.h"            // 定时器延时
+#include "pi_parameter.h"          // PI参数
+#include "mdl_applicationDevErr.h" // 应用层设备错误
+#include "mse.h"                    // MSE模块
+#include "motor_main.h"            // 电机主模块
+#include "mdl_caps_charge_monitor.h"// 电容充电监控模块
+#include "nm.h"                    // 网络管理
+#include "mdl_car.h"               // 整车模块
+
+#include "nvm.h"                   // NVM非易失存储
+#include "mdl_temp.h"              // 温度模块
+
+/* ---- 全局调试/标志变量 ---- */
+uint16 early = 0;       // 提前使能标志（调试用）
+uint16 clearFlag = 0;   // 清除标志（调试用）
+
+/*************************************************************************************************************
+ *                                  PRIVATE DEFINES                                                          *
+ *************************************************************************************************************/
+
+/* ---- ISM功能开关宏定义 ---- */
+#define ENABLE_SPEED_LOOP                               TRUE   // 使能速度环控制
+#define MDL_ISM_ZERO_TORQUE_TOOTH_OFFSET_ENABLE         FALSE  // 零扭矩齿隙偏移使能（关闭）
+#define MDL_ISM_VARIABLE_STEP_ENABLE                    FALSE  // 可变步长使能（关闭）
+
+/* 零扭矩齿隙偏移阈值：100 * 0.1 = 10 Nm */
+#define MDL_ISM_ZERO_TORQUE_TOOTH_OFFSET_THRESHOLD      100
+/* 零扭矩齿隙偏移量：10.0f * 0.1 = 0.3 Nm */
+#define MDL_ISM_ZERO_TORQUE_TOOTH_OFFSET                10.0f
+
+/*************************************************************************************************************
+ *                                  PRIVATE DATA TYPES                                                       *
+ *************************************************************************************************************/
+
+/*************************************************************************************************************
+ *                                  PRIVATE VARIABLES                                                        *
+ *************************************************************************************************************/
+
+/* ---- 接收来自上层软件的ISM控制命令 ---- */
+MDL_ISM_RxFromSwcCmd_S ismCmdRx = { 0 };
+
+/* ---- ISM初始化完成标志 ---- */
+boolean ismInitFinishFlag = FALSE;
+
+/* ---- ISM核心句柄，保存运行状态和指令 ---- */
+static MDL_ISM_handle_S MDL_ISM_Handle    = { 0 };
+
+/* ---- ISM错误记录结构 ---- */
+static MDL_ISM_err_S   MDL_ISM_mErrors    = { 0 };
+
+/* ---- ISM当前状态，默认为START ---- */
+static MDL_ISM_state_E MDL_ISM_mState     = MDL_ISM_state_START;
+
+/* ---- 放电状态标志 ---- */
+static boolean          MDL_ISM_mDischarge = FALSE;
+
+/* ---- 系统故障标志 ---- */
+static boolean          MDL_ISM_mSysFault  = FALSE;
+
+/* ---- 斜坡步长参数（每1ms调用一次的增量）---- */
+static uint16 MDL_ISM_speedStep  = 100;                          // 速度步长：100 * 0.3 = 30 rpm/ms
+static uint16 MDL_ISM_torqueStep = CFG_TORQUE_STEP_PER_MILSECOND;// 扭矩步长：配置值 * 0.1 Nm/ms
+static uint16 MDL_ISM_isStep     = 1;                            // 电流步长：1 * 0.1A/ms
+static uint16 MDL_ISM_thetaStep  = 2;                            // 角度步长：2 * 0.01098°/ms
+
+/* ---- 速度上下限 (rpm精度) ---- */
+static sint32 MDL_ISM_spd_upLimit    = 80000;
+static sint32 MDL_ISM_spd_underLimit = -80000;
+
+/* ---- 扭矩上下限（电机本体的最大扭矩，不可变；另有单独扭矩管理函数）---- */
+static sint16 MDL_ISM_torque_upLimit    = (sint16)(CFG_MOTOR_T_MAX * TORQUE_PRECISION);
+static sint16 MDL_ISM_torque_underLimit = (sint16)(-(CFG_MOTOR_T_MAX * TORQUE_PRECISION));
+
+/* ---- 电流上下限 (0.1A精度) ---- */
+static sint16 MDL_ISM_is_upLimit    = CFG_is_Max * 10;
+static sint16 MDL_ISM_is_underLimit = -CFG_is_Max * 10;
+
+/* ---- 角度上下限（对应0~32768表示0~360度，这里限制0~180度即0~16383）---- */
+static sint16 MDL_ISM_theta_upLimit    = 16383;
+static sint16 MDL_ISM_theta_underLimit = 0;
+
+/* ---- 速度环扭矩步长和Id/Iq步长 ---- */
+static uint16 MDL_ISM_trqStepSpdLoop = CFG_TORQUE_STEP_PER_MILSECOND; // 速度环扭矩步长
+static uint16 MDL_ISM_idqStep = 1;                                    // Id/Iq电流步长
+
+/* ---- Id/Iq电流上下限 ---- */
+static sint16 MDL_ISM_id_upLimit      = 0;               // Id上限（通常为负或零，用于弱磁）
+static sint16 MDL_ISM_iq_upLimit      = CFG_is_Max * 10; // Iq上限
+static sint16 MDL_ISM_idq_underLimit  = -CFG_is_Max * 10;// Id/Iq下限
+
+/* ---- 点火信号状态变量 (KL15) ---- */
+static boolean KL15IoSignal     = FALSE;   // KL15当前IO信号
+static boolean KL15IoSignalLast = FALSE;   // KL15上一次IO信号（用于边沿检测）
+static boolean powerDownStartFlag     = FALSE;   // 下电流程启动标志
+static boolean powerDownSpdCheckFlag  = FALSE;   // 下电速度检测标志

@@ -1,0 +1,2182 @@
+/*********************************************************************************************************//**
+ * @file    mdl_ism.c                                                                                        *
+ * @authors 																							 *
+ * @brief   Inverter State Machine (ISM) source file.                                                        *
+ *************************************************************************************************************
+																											 *
+ *************************************************************************************************************/
+
+/*************************************************************************************************************
+ *                                  INCLUDE FILES                                                            *
+ *************************************************************************************************************/
+#include "boardinterface.h"
+
+#include "mdl_ism.h"
+#include "foc.h"
+#include "utils.h"
+#include "function.h"
+#include "drive_motor_ctrl.h"
+#include <string.h>
+#include "cfg_motor.h"
+#include "mdl_errorCtrl.h"
+#include "mdl_test.h"
+#include "mdl_angle_calspdloop.h"
+#include "mdl_anti_slide_slope.h"
+#include "timerDelay.h"
+#include "pi_parameter.h"
+#include "mdl_applicationDevErr.h"
+#include "mse.h"
+#include "motor_main.h"
+#include "mdl_errorCtrl.h"
+//#include "SBC_RteIF.h"
+//#include "bsp_res_ad2s1210.h"
+#include "mdl_caps_charge_monitor.h"
+#include "nm.h"
+#include "mdl_car.h"
+
+#include "nvm.h"
+#include "mdl_temp.h"
+
+uint16 early = 0;
+uint16 clearFlag = 0;
+
+/*************************************************************************************************************
+ *                                  PRIVATE DEFINES                                                          *
+ *************************************************************************************************************/
+#define ENABLE_SPEED_LOOP                               TRUE
+#define MDL_ISM_ZERO_TORQUE_TOOTH_OFFSET_ENABLE         FALSE    //FALSE   TRUE
+#define MDL_ISM_VARIABLE_STEP_ENABLE                    FALSE    
+#define MDL_ISM_ZERO_TORQUE_TOOTH_OFFSET_THRESHOLD      100       //零扭矩-顶齿扭矩阈值，30*0.1=3Nm
+#define MDL_ISM_ZERO_TORQUE_TOOTH_OFFSET                10.0f     //零扭矩-顶齿扭矩为3*0.1=0.3NM
+
+/*************************************************************************************************************
+ *                                  PRIVATE DATA TYPES                                                       *
+ *************************************************************************************************************/
+
+/*************************************************************************************************************
+ *                                  PRIVATE VARIABLES                                                        *
+ *************************************************************************************************************/
+//µ÷ÊÔstatic MDL_ISM_handle_S MDL_ISM_Handle    = { 0 };
+MDL_ISM_RxFromSwcCmd_S ismCmdRx = { 0 };
+
+boolean ismInitFinishFlag = FALSE;
+static MDL_ISM_handle_S MDL_ISM_Handle    = { 0 };
+static MDL_ISM_err_S   MDL_ISM_mErrors    = { 0 };
+static MDL_ISM_state_E MDL_ISM_mState     = MDL_ISM_state_START;
+static boolean          MDL_ISM_mDischarge = FALSE;
+static boolean          MDL_ISM_mSysFault  = FALSE;
+static uint16 MDL_ISM_speedStep = 100;														//	0.3rpm/1ms
+static uint16 MDL_ISM_torqueStep = CFG_TORQUE_STEP_PER_MILSECOND; 						//	0.1NM/1 CFG_TORQUE_STEP_7_PER_MILSECOND
+static uint16 MDL_ISM_isStep = 1;														    //	0.1A/1ms
+static uint16 MDL_ISM_thetaStep = 2;													    //	0.01098°/1 20000
+static sint32 MDL_ISM_spd_upLimit = 80000;
+static sint32 MDL_ISM_spd_underLimit = -80000;
+//这里是电机本体的最大扭矩，不变。有单独的扭矩管理函数
+static sint16 MDL_ISM_torque_upLimit = (sint16)(CFG_MOTOR_T_MAX * TORQUE_PRECISION);
+static sint16 MDL_ISM_torque_underLimit = (sint16)(-(CFG_MOTOR_T_MAX * TORQUE_PRECISION));
+static sint16 MDL_ISM_is_upLimit = CFG_is_Max*10;
+static sint16 MDL_ISM_is_underLimit = -CFG_is_Max*10;
+static sint16 MDL_ISM_theta_upLimit = 16383;
+static sint16 MDL_ISM_theta_underLimit = 0;
+static uint16 MDL_ISM_trqStepSpdLoop = CFG_TORQUE_STEP_PER_MILSECOND; 					//	0.1NM/1
+static uint16 MDL_ISM_idqStep = 1;
+static sint16 MDL_ISM_id_upLimit = 0;
+static sint16 MDL_ISM_iq_upLimit = CFG_is_Max*10;
+static sint16 MDL_ISM_idq_underLimit = -CFG_is_Max*10;	
+static boolean          MDL_ISM_mIgnition  = FALSE;
+static boolean          KL15IoSignal  = FALSE;
+static boolean          KL15IoSignalLast  = FALSE;
+static boolean          powerDownStartFlag  = FALSE;
+static boolean          powerDownSpdCheckFlag  = FALSE;
+static MDL_CAPS_MON_dischargeStatus_E MDL_ISM_capsDischarged = MDL_CAPS_MON_dischargeStatus_noOperation;
+
+ForkliftCtrlIn_S ctrlIn;
+/*************************************************************************************************************
+ *                                  GLOBAL VARIABLES DEFINITION                                              *
+ *************************************************************************************************************/
+boolean ControlSwitchFlag = TRUE; //FALSE	 TRUE	    			//!< 增加上位机整车控制选择标志位,默认上位机控制,0:上位机控制，1:VCU控制
+sint16 torquecmd = 0;								//!< 接收VCU的扭矩
+uint32 time_delta = 0;
+extern MDL_TestOpenLoop_Ctrl_S temp_ctrl;
+
+extern int AllBrakeSignal;
+int vcuFlag[6] = {0,0,0};
+/*************************************************************************************************************
+ *                                  PRIVATE FUNCTIONS DECLARATION                                            *
+ *************************************************************************************************************/
+static void MDL_ISM_getCommand(MDL_ISM_RxFromSwcCmd_S *param);//static void MDL_ISM_getCommand(MDL_ISM_RxFromSwcCmd_S *param);
+static boolean MDL_ISM_checkLockout(void); 
+static void   MDL_ISM_handleStart(void);
+static void   MDL_ISM_handleWait(void);
+static void   MDL_ISM_handleReady(void);
+static void   MDL_ISM_handleSetup(void);
+static void   MDL_ISM_handleRun(void);
+static void   MDL_ISM_handleLockout(void);
+static void   MDL_ISM_handleDischarge(void);
+static void   MDL_ISM_handleShutDown(void);
+static void   MDL_ISM_handleFault(void);
+
+/*************************************************************************************************************
+ *                                  PUBLIC FUNCTIONS DEFINITION                                              *
+ *************************************************************************************************************/
+/*********************************************************************************************************//**
+ * @brief Function used to initialise Inverter State Machine (ISM).
+ *************************************************************************************************************
+ * @param  [in]  none
+ * @param  [out] none
+ * @return No return value.
+ *************************************************************************************************************
+ * @authors
+ * @date
+ *************************************************************************************************************/
+
+boolean GetEnableState()
+{
+	return MDL_ISM_Handle.driveCmd.enableInverter_REQ;
+}
+
+void MDL_ISM_init(ERR_E * err)
+{
+	ERR_E errLocal = ERR_OK;
+
+	NULL_CHECK1(errLocal, err);
+
+	if (errLocal == ERR_OK)
+	{
+		if (ismInitFinishFlag == TRUE)
+		{
+			errLocal = ERR_ALREADY_INITIALIZED;
+		}
+		else
+		{
+			;
+		}
+	}
+	else
+	{
+		;
+	}
+
+	if (errLocal == ERR_OK)
+	{
+	    memset(&MDL_ISM_Handle, 0, sizeof(MDL_ISM_handle_S));
+	    memset(&MDL_ISM_mErrors, 0, sizeof(MDL_ISM_err_S));
+	    memset(&ismCmdRx, 0, sizeof(MDL_ISM_RxFromSwcCmd_S));
+
+		MDL_ISM_mState = MDL_ISM_state_START;
+		MDL_ISM_mIgnition = FALSE;
+		MDL_ISM_mDischarge = FALSE;
+		MDL_ISM_mSysFault = FALSE;
+		ismInitFinishFlag = TRUE;
+	}
+	else
+	{
+		;
+	}
+
+	if (err != NULL_PTR)
+	{
+		*err = errLocal;
+	}
+    return;
+}
+
+#pragma CODE_SECTION(get_ismCmdRx, ".TI.ramfunc");
+//get can msg signal
+void get_ismCmdRx(void)
+{
+	//来自上位机的指令
+    if (tNmRxPcuBfiDrvCmd0x010.msgUpd==1)
+    {
+        ismCmdRx.driveCmd_m.enableInverter_REQ = tNmRxPcuBfiDrvCmd0x010.PCU_BFI_enable_inverter_REQ;
+        ismCmdRx.driveCmd_m.dischargeInverter_REQ = tNmRxPcuBfiDrvCmd0x010.PCU_BFI_discharge_inverter_REQ;
+        ismCmdRx.driveCmd_m.cmdDirectionReference = tNmRxPcuBfiDrvCmd0x010.PCU_BFI_cmd_direction_reference;
+        ismCmdRx.driveCmd_m.AngleAlign = tNmRxPcuBfiDrvCmd0x010.PCU_LTS_angle_calibrate_REQ;
+        ismCmdRx.driveCmd_m.cmdDriveMode_MUX = tNmRxPcuBfiDrvCmd0x010.PCU_BFI_cmd_drive_mode_MUX;
+
+        ismCmdRx.driveCmd_m.ControlSwitch = tNmRxPcuBfiDrvCmd0x010.PCU_LTS_ControlSwitch;
+        //TODO:增加弱磁模式赋值
+        ismCmdRx.driveCmd_m.cmdFieldWeakenMode = tNmRxPcuBfiDrvCmd0x010.PCU_BFI_Weak_Mode_cmd;
+
+        tNmRxPcuBfiDrvCmd0x010.msgUpd = 0;
+    }
+	
+	//调试
+	//Cmd_Is_RP = 1000;
+	if (ismCmdRx.driveCmd_m.cmdDriveMode_MUX == FOC_driveMode_CURRENT)
+	{
+		ismCmdRx.driveCmd_m.cmdIs = tNmRxPcuBfiDrvCmd0x010.PCU_BFI_cmd_is;
+		ismCmdRx.driveCmd_m.cmdTheta = tNmRxPcuBfiDrvCmd0x010.PCU_BFI_cmd_theta;
+		ismCmdRx.driveCmd_m.cmdTorque = 0;
+		ismCmdRx.driveCmd_m.cmdSpeed  = 0;
+		ismCmdRx.driveCmd_m.idCmd = 0;
+		ismCmdRx.driveCmd_m.iqCmd  = 0;
+	}
+	else if (ismCmdRx.driveCmd_m.cmdDriveMode_MUX == FOC_driveMode_TORQUE)
+	{
+		ismCmdRx.driveCmd_m.cmdIs = 0;
+		ismCmdRx.driveCmd_m.cmdTheta = 0;
+		ismCmdRx.driveCmd_m.cmdTorque = tNmRxPcuBfiDrvCmd0x010.PCU_BFI_cmd_torque;
+		ismCmdRx.driveCmd_m.cmdSpeed  = 0;
+		ismCmdRx.driveCmd_m.idCmd = 0;
+		ismCmdRx.driveCmd_m.iqCmd  = 0;
+	}
+	else if (ismCmdRx.driveCmd_m.cmdDriveMode_MUX == FOC_driveMode_SPEED)
+	{
+		ismCmdRx.driveCmd_m.cmdIs = 0;
+		ismCmdRx.driveCmd_m.cmdTheta = 0;
+		ismCmdRx.driveCmd_m.cmdTorque = 0;
+		ismCmdRx.driveCmd_m.cmdSpeed = tNmRxPcuBfiDrvCmd0x010.PCU_BFI_cmd_speed;
+		ismCmdRx.driveCmd_m.idCmd = 0;
+		ismCmdRx.driveCmd_m.iqCmd  = 0;
+	}
+	else if(ismCmdRx.driveCmd_m.cmdDriveMode_MUX == FOC_driveMode_AGING)
+	{
+		ismCmdRx.driveCmd_m.cmdIs = tNmRxPcuBfiDrvCmd0x010.PCU_BFI_cmd_is;
+//		ismCmdRx.driveCmd_m.cmdTheta = 0;
+//		ismCmdRx.driveCmd_m.cmdTorque = 0;
+//		ismCmdRx.driveCmd_m.cmdSpeed  = 0;
+//		ismCmdRx.driveCmd_m.idCmd = 0;
+//		ismCmdRx.driveCmd_m.iqCmd = 0;
+	}
+	else
+	{
+		ismCmdRx.driveCmd_m.cmdIs     = 0;
+		ismCmdRx.driveCmd_m.cmdTheta  = 0;
+		ismCmdRx.driveCmd_m.cmdTorque = 0;
+		ismCmdRx.driveCmd_m.cmdSpeed  = 0;
+		ismCmdRx.driveCmd_m.idCmd = 0;
+		ismCmdRx.driveCmd_m.iqCmd  = 0;
+	}
+
+}
+
+uint16 KL15State = 0;
+//uint16 IgnitionSpdData = 0;
+uint16 driverEnableFormKL = 1;//从钥匙动作、速度、放电状态判断是否可以使能
+static uint32 powerDownStartTime = 0U;
+/*********************************************************************************************************//**
+ * @brief   KL15 钥匙信号状态判断
+ * @details 判断钥匙信号在不同逆变器状态、转速下的动作，输出是否可以使能
+ *************************************************************************************************************
+ * @param  void
+ * @return No return value.
+ *************************************************************************************************************
+ * @authors
+ * @date
+ *************************************************************************************************************/
+#pragma CODE_SECTION(KL15StateChange, ".TI.ramfunc");
+void KL15StateChange(void)
+{
+    ERR_E             errLocal = ERR_OK;
+
+    KL15IoSignal = readKL15Signal();
+//    KL15IoSignal = IgnitionData;
+
+//    vcuFlag[0] = KL15IoSignal;
+    switch (KL15State)
+    {
+    case 0:
+        if (KL15IoSignal == TRUE)//第一次上电
+        {
+            if (powerDownSpdCheckFlag == FALSE)
+            {
+                if (spdCalRefresh == TRUE)
+                {
+                    //使用实时速度原因：避免避免高速关钥匙后，在低压电断后，车速依旧很高，又打开钥匙
+                    if (fabsf(FOC_getSpdRealTime()) > 100.0f)
+                    {
+                        MDL_ISM_mIgnition = FALSE;
+                    }
+                    else
+                    {
+                        MDL_ISM_mIgnition = TRUE;
+                        powerDownSpdCheckFlag = TRUE;
+                        KL15State = 1;
+                    }
+                }
+                else
+                {
+                    MDL_ISM_mIgnition = FALSE;
+                }
+            }
+
+            powerLock();
+        }
+        else
+        {
+            MDL_ISM_mIgnition = FALSE;
+        }
+        break;
+
+    case 1://确认点火之后，检测钥匙关闭
+        //关钥匙动作，进行下电计时
+        if ((KL15IoSignalLast == TRUE)&&(KL15IoSignal == FALSE))
+        {
+            powerDownStartTime = ExtDep_TimerCounter_Get();
+
+            driverEnableFormKL = 0;
+
+            KL15State = 2;
+        }
+        break;
+
+    case 2:
+        if (KL15IoSignal == TRUE)//重新打开钥匙
+        {
+            if ((MDL_ISM_mState == MDL_ISM_state_DISCHARGE)) //避免在放电过程中，重新开钥匙
+            {
+                GATE_DRIVE_disable();
+                GATE_DRIVE_pwmOff();
+
+                MDL_CAPS_resetDischarge();
+
+                driverEnableFormKL = 1;
+                MDL_ISM_mState = MDL_ISM_state_READY;
+                KL15State = 1;
+            }
+            else if (fabsf(FOC_mFeedback.speedToVCURpm) > 10.0f)
+            {
+                driverEnableFormKL = 0;
+            }
+            else
+            {
+                driverEnableFormKL = 1;
+                MDL_ISM_mState = MDL_ISM_state_READY;
+                KL15State = 1;
+            }
+        }
+        else
+        {
+            //关闭钥匙开始计时
+            if (TRUE == TimeDealy_STM_checkTimeout(powerDownStartTime, 2400000, &errLocal))
+            {
+                GATE_DRIVE_disable();
+                GATE_DRIVE_pwmOff();
+
+                MDL_ISM_mState                = MDL_ISM_state_SHUT_DOWN;
+
+                powerUnlock();
+            }
+        }
+        break;
+    }
+    KL15IoSignalLast = KL15IoSignal;
+//    vcuFlag[1] = KL15State;
+}
+/*********************************************************************************************************//**
+ * @brief   Inverter State Machine handler.
+ * @details This handler executes periodically, updates the ISM state and controls the overall application
+ *          execution. Nothing can move if the ISM state does not allow it.
+ *************************************************************************************************************
+ * @param  [in]            *param - MDL_ISM_RxFromSwcCmd_S
+ * @return No return value.
+ *************************************************************************************************************
+ * @authors
+ * @date
+ *************************************************************************************************************/
+#pragma CODE_SECTION(MDL_ISM_handler, ".TI.ramfunc");
+void MDL_ISM_handler(void)//void MDL_ISM_handler(MDL_ISM_RxFromSwcCmd_S *param)
+{
+    MDL_ISM_RxFromSwcCmd_S *param = NULL_PTR;
+    ERR_E             errLocal = ERR_OK;
+
+    float32 spdDischarge = FOC_mFeedback.speedToVCURpm;
+
+    get_ismCmdRx();
+    
+    param = &ismCmdRx;
+    NULL_CHECK1(errLocal, param);
+
+    if(errLocal == ERR_OK)
+    {
+        // 检查系统故障状态
+        MDL_ISM_mSysFault = (MDL_ERRCTRL_getSysFault()) ||  (FOC_getSysErr()) || (getWarmStartFlg() == TRUE);
+
+        KL15StateChange();
+        // 更新指令
+        MDL_ISM_getCommand(param);
+
+        if (MDL_ISM_mState != MDL_ISM_state_FAULT)
+        {
+            tNmRxPcuBfiDrvErr0x014.msgUpd = 0;
+        }
+
+
+        //若接收到放电指令，则优先执行
+        if(MDL_ISM_Handle.driveCmd.dischargeInverter_REQ == TRUE)
+        {
+            if (fabsf(spdDischarge) <= 50.0f)//避免高转速直接关钥匙时进入放电
+            {
+                MDL_ISM_mState = MDL_ISM_state_DISCHARGE;
+            }
+        }
+        else
+        {
+            ;
+        }
+        /* ---------------------- *
+         *           ISM          *
+         * ---------------------- */
+        switch(MDL_ISM_mState)
+        {
+            case MDL_ISM_state_START :
+                MDL_ISM_handleStart();  
+
+                if(MDL_ISM_mErrors.event.R != 0u)
+                {
+                    MDL_ISM_mErrors.state.B.start = TRUE;
+                    MDL_ISM_mState                = MDL_ISM_state_FAULT;
+                }
+                else
+                {
+                    MDL_ISM_mErrors.state.B.start = FALSE;
+                }
+
+                break;
+            case MDL_ISM_state_WAIT :
+                MDL_ISM_handleWait();  
+
+                if(MDL_ISM_mErrors.event.R != 0u)
+                {
+                    MDL_ISM_mErrors.state.B.wait = TRUE;
+                    MDL_ISM_mState               = MDL_ISM_state_FAULT;
+                }
+                else
+                {
+                    MDL_ISM_mErrors.state.B.wait = FALSE;
+                }
+
+                break;
+            case MDL_ISM_state_READY :
+                MDL_ISM_handleReady();
+
+                if(MDL_ISM_mErrors.event.R != 0u)
+                {
+                    MDL_ISM_mErrors.state.B.ready = TRUE;
+                    MDL_ISM_mState                = MDL_ISM_state_FAULT;
+                }
+                else
+                {
+                    MDL_ISM_mErrors.state.B.ready = FALSE;
+                }
+
+                break;
+            case MDL_ISM_state_SETUP :
+                MDL_ISM_handleSetup();
+
+                if(MDL_ISM_mErrors.event.R != 0u)
+                {
+                    MDL_ISM_mErrors.state.B.setup = TRUE;
+                    MDL_ISM_mState                = MDL_ISM_state_FAULT;
+                }
+                else
+                {
+                    MDL_ISM_mErrors.state.B.setup = FALSE;
+                }
+
+                break;
+            case MDL_ISM_state_RUN :
+                MDL_ISM_handleRun();  
+
+                if(MDL_ISM_mErrors.event.R != 0u)
+                {
+                    // 快速响应停止FOC
+                    FOC_stop();
+                    MDL_ISM_mErrors.state.B.run = TRUE;
+                    MDL_ISM_mState              = MDL_ISM_state_FAULT;
+                }
+                else
+                {
+                    MDL_ISM_mErrors.state.B.run = FALSE;
+                }
+
+                break;
+            case MDL_ISM_state_LOCKOUT :
+                MDL_ISM_handleLockout();  
+
+                if(MDL_ISM_mErrors.event.R != 0u)
+                {
+                    MDL_ISM_mErrors.state.B.lockout = TRUE;
+                    MDL_ISM_mState                  = MDL_ISM_state_FAULT;
+                }
+                else
+                {
+                    MDL_ISM_mErrors.state.B.lockout = FALSE;
+                }
+
+                break;
+            case MDL_ISM_state_DISCHARGE :  
+                MDL_ISM_handleDischarge();
+
+                if(MDL_ISM_mErrors.event.R != 0u)
+                {
+                    MDL_ISM_mErrors.state.B.discharge = TRUE;
+                    MDL_ISM_mState                    = MDL_ISM_state_FAULT;
+                }
+                else
+                {
+                    MDL_ISM_mErrors.state.B.discharge = FALSE;
+                }
+
+                break;
+            case MDL_ISM_state_SHUT_DOWN :
+                MDL_ISM_handleShutDown();
+
+                if(MDL_ISM_mErrors.event.R != 0u)
+                {
+                    MDL_ISM_mErrors.state.B.shutdown = TRUE;
+                    MDL_ISM_mState                   = MDL_ISM_state_FAULT;
+                }
+                else
+                {
+                    MDL_ISM_mErrors.state.B.shutdown = FALSE;
+                }
+
+                break;
+            case MDL_ISM_state_FAULT :
+                // 停止FOC
+                FOC_stop();
+                MDL_ISM_handleFault();
+
+                break;
+
+            default :
+                MDL_ISM_mState = MDL_ISM_state_FAULT;
+                break;
+        }
+
+    }
+    else
+    {
+        // Error is already set
+    }
+
+	if ((MDL_ISM_mErrors.state.R != 0u) || (MDL_ISM_mErrors.event.R != 0u))
+	{
+		//登记故障
+		MDL_appDevErrIn(AppErr_Mdl_ISM, ERR_FAIL);
+	}
+	else
+	{
+		;
+	}
+
+    return;
+}
+
+/*********************************************************************************************************//**
+ * @brief Function used to retrieve ISM errors.
+ *************************************************************************************************************
+ * @return ISM errors.
+ *************************************************************************************************************
+ * @author
+ * @date
+ *************************************************************************************************************/
+MDL_ISM_err_S MDL_ISM_getErrors(void)
+{
+    return MDL_ISM_mErrors;
+}
+
+/*********************************************************************************************************//**
+ * @brief 清除LockOut故障.
+ *************************************************************************************************************
+ * @return none
+ *************************************************************************************************************
+ * @author
+ * @date
+ *************************************************************************************************************/
+void MDL_ISM_ClearLockOut(void)
+{
+    MDL_ISM_mErrors.state.B.lockout = FALSE;
+}
+
+/*********************************************************************************************************//**
+ * @brief 清除Ignition故障.
+ *************************************************************************************************************
+ * @return none
+ *************************************************************************************************************
+ * @author
+ * @date
+ *************************************************************************************************************/
+void MDL_ISM_ClearIgnition(void)
+{
+    MDL_ISM_mErrors.event.B.earlyEnable = FALSE;
+	MDL_ISM_mErrors.event.B.ignitionSequence = FALSE;
+}
+
+/*********************************************************************************************************//**
+ * @brief Çå³ýISM¹ÊÕÏ.
+ *************************************************************************************************************
+ * @return none
+ *************************************************************************************************************
+ * @author
+ * @date
+ *************************************************************************************************************/
+void MDL_ISM_ClearErr(void)
+{
+	MDL_ISM_mErrors.event.R = 0;
+	MDL_ISM_mErrors.state.R = 0;
+}
+
+/*********************************************************************************************************//**
+ * @brief Function used to retrieve the current ISM state.
+ *************************************************************************************************************
+ * @return Actual ISM state.
+ *************************************************************************************************************
+ * @author
+ * @date
+ *************************************************************************************************************/
+MDL_ISM_state_E MDL_ISM_getState(void)
+{
+    return MDL_ISM_mState;
+}
+
+/*********************************************************************************************************//**
+ * @brief Function used to retrieve the last updated IGNITION status.
+ *************************************************************************************************************
+ * @return TRUE if HIGH, FALSE if LOW.
+ *************************************************************************************************************
+ * @author
+ * @date
+ *************************************************************************************************************/
+boolean MDL_ISM_getIgnStatus(void)
+{
+    return MDL_ISM_mIgnition;
+}
+
+/*********************************************************************************************************//**
+ * @brief Function used to retrieve the inverter discharge status.
+ *************************************************************************************************************
+ * @return TRUE if discharge command was received, FALSE otherwise.
+ *************************************************************************************************************
+ * @author
+ * @date
+ *************************************************************************************************************/
+boolean MDL_ISM_getDischargeStatus(void)
+{
+    return MDL_ISM_mDischarge;
+}
+
+/*************************************************************************************************************
+ *                                  PRIVATE FUNCTIONS DEFINITION                                             *
+ *************************************************************************************************************/
+/*********************************************************************************************************//**
+ * @brief Function used to get the new command .
+ *************************************************************************************************************
+ * @param  [in, out]       *param - 指向指令的指针
+ * @return No return value.
+ *************************************************************************************************************
+ * @authors
+ * @date
+ *************************************************************************************************************/
+#pragma CODE_SECTION(MDL_ISM_getCommand, ".TI.ramfunc");
+static void MDL_ISM_getCommand(MDL_ISM_RxFromSwcCmd_S *param)
+{
+
+    static int VCUEnableZ = 0;
+    static int KEYEnableZ = 0;
+
+    static int VCUEnableSafeState = 0;
+
+    static int KeyErr = 0;
+    //整车控制状态
+    static boolean CarInControl = FALSE;
+    sint16 torqCmdFromVcu = 0;
+    sint16 spdCmdFromVcu = 0;
+    uint8  accPositionFromVcu = 0;
+    boolean MCUEnCmdFromVcu = FALSE;
+    boolean HandBrkStsFromVcu = FALSE;
+    boolean BrkStsFromVcu = FALSE;
+    
+    boolean ActiveDischgFromVcu = FALSE;
+
+    FOC_feedback_S *focFedBack_temp;
+
+    focFedBack_temp = FOC_getFeedbackPointer();
+
+    // torqCmdFromVcu = param->car314RxCmd_m.VCU_MotorTorReq;  
+    // spdCmdFromVcu = param->car314RxCmd_m.VCU_MotorSpdReq;
+    // accPositionFromVcu = param->car314RxCmd_m.VCU_AccPosition;
+    // MCUEnCmdFromVcu = param->car314RxCmd_m.VCU_MCUEnCmd;
+    // HandBrkStsFromVcu = param->car314RxCmd_m.VCU_HandBrkSts; 
+    // BrkStsFromVcu = param->car314RxCmd_m.VCU_BrkSts; 
+    // GearStsFromVcu = param->car314RxCmd_m.VCU_GearSts; 
+    // ActiveDischgFromVcu = param->car314RxCmd_m.VCU_ActiveDischg; 
+
+    // //此时上位机控制，需确保此时在开波使能和油门、刹车指令前
+    // if((CarInControl == FALSE)&&(torqCmdFromVcu==0)&&(spdCmdFromVcu==0)&& \
+    // (accPositionFromVcu == 0)&&(MCUEnCmdFromVcu==FALSE)&&(HandBrkStsFromVcu==1)&& \
+    // (BrkStsFromVcu == 0)&&(GearStsFromVcu==MDL_CAR_MOTOR_PARK_MODE)&&(ActiveDischgFromVcu==FALSE))
+    // {
+    //     // 允许更新控制开关
+    //     ControlSwitchFlag = param->driveCmd_m.ControlSwitch;
+    // }
+    // else{;}
+
+    //上位机控制
+    if(ControlSwitchFlag == FALSE)
+    {
+        //调试
+        //param->driveCmd_m.MUX_3.cmdIs = 1000;
+        // 更新指令
+        MDL_ISM_Handle.driveCmd = param->driveCmd_m;
+        if (driverEnableFormKL == FALSE)
+        {
+            MDL_ISM_Handle.driveCmd.enableInverter_REQ = FALSE;
+        }
+        //调试
+        //MDL_ISM_Handle.driveCmd.MUX_3.cmdIs = 1000;
+//        if (param->errClrCmd_m == 1)
+//        {
+//            MDL_ISM_Handle.errorClearCmd = param->errClrCmd_m;
+//
+//            param->errClrCmd_m = 0;
+//        }
+    }
+    else
+    {
+//        #if 0
+        CarInControl = TRUE;
+        MDL_CAR_MOTOR_MODE_E carMode = MDL_CAR_MOTOR_MODE_NO_OPERATION;
+
+        //接收上位机清除故障指令
+        MDL_ISM_Handle.errorClearCmd = param->errClrCmd_m;
+        MDL_ISM_Handle.driveCmd.cmdIs = 0;
+        MDL_ISM_Handle.driveCmd.cmdTheta = 0;
+        MDL_ISM_Handle.driveCmd.idCmd = 0;
+        MDL_ISM_Handle.driveCmd.iqCmd = 0;
+        MDL_ISM_Handle.driveCmd.cmdTorque = 0;
+        MDL_ISM_Handle.driveCmd.cmdSpeed = 0;
+
+        ERR_E tempErrLocal = 0;
+
+        float lowVdcVolt = MDL_TEMP_getTemp(MDL_TEMP_sensor_P_KL30,&tempErrLocal);
+
+
+        static int lowVdcVoltFlag = 0;
+
+        if(lowVdcVolt < 9)
+            lowVdcVoltFlag = 1;
+        else if(lowVdcVolt > 10.5)
+            lowVdcVoltFlag = 0;
+
+        //增加状态判断，解决钥匙重复开关时，VCU发送使能先于状态机跳转
+        if ((tNmRxVcuDrvMcu1_0xCFF08EF.msgUpd == TRUE)&&(tNmRxVcuDrvMcu1_0xCFF08EF.msgMiss == FALSE)
+                && (MDL_ISM_mState != MDL_ISM_state_START)&& (MDL_ISM_mState != MDL_ISM_state_WAIT))
+        {
+
+            if(fabsf(focFedBack_temp->speedToVCURpm) > 50.0f)
+            {
+                if((KL15IoSignal == FALSE) &&(KEYEnableZ == TRUE))
+                {
+                    KeyErr = TRUE;
+                }
+
+                if((tNmRxVcuDrvMcu1_0xCFF08EF.VCU_DriveMCU_Enable == TRUE) &&(VCUEnableZ == FALSE))
+                {
+                    VCUEnableSafeState = 0;
+                }
+            }
+            else
+            {
+                if((KeyErr == TRUE) || (lowVdcVoltFlag))
+                {
+                    VCUEnableSafeState = 0;
+                }
+                else
+                {
+                    VCUEnableSafeState = tNmRxVcuDrvMcu1_0xCFF08EF.VCU_DriveMCU_Enable;
+                }
+            }
+
+            VCUEnableZ = tNmRxVcuDrvMcu1_0xCFF08EF.VCU_DriveMCU_Enable;
+            KEYEnableZ = KL15IoSignal;
+
+            MDL_ISM_Handle.driveCmd.enableInverter_REQ = VCUEnableSafeState;//tNmRxVcuDrvMcu1_1_0xCFF08EF.VCU_DriveMCU1_Enable;
+
+
+
+            if (driverEnableFormKL == FALSE)
+            {
+                MDL_ISM_Handle.driveCmd.enableInverter_REQ = FALSE;
+            }
+
+            //整车模式判断
+            carMode = (MDL_CAR_MOTOR_MODE_E)tNmRxVcuDrvMcu1_0xCFF08EF.VCU_DriveMCU_ReqMode;
+
+            // 根据整车相关指令对ISM指令进行改写
+            switch(carMode)
+            {
+                case MDL_CAR_MOTOR_MODE_NO_OPERATION:
+                    MDL_ISM_Handle.driveCmd.cmdDriveMode_MUX = FOC_driveMode_DISABLED;
+//                    MDL_ISM_Handle.driveCmd.dischargeInverter_REQ = FALSE;
+                    break;
+                case MDL_CAR_MOTOR_MODE_TORQUE_MODE:
+                    MDL_ISM_Handle.driveCmd.cmdDriveMode_MUX = FOC_driveMode_TORQUE;
+                    MDL_ISM_Handle.driveCmd.cmdTorque = CAR_FORWARD * (tNmRxVcuDrvMcu1_0xCFF08EF.VCU_DriveMCU_ReqTorq*TORQUE_PRECISION);      //TORQUE_PRECISION
+//                    MDL_ISM_Handle.driveCmd.dischargeInverter_REQ = FALSE;
+                    break;
+                case MDL_CAR_MOTOR_MODE_SPEED_MODE:
+                    MDL_ISM_Handle.driveCmd.cmdDriveMode_MUX = FOC_driveMode_SPEED;
+                    MDL_ISM_Handle.driveCmd.cmdSpeed = CAR_FORWARD * tNmRxVcuDrvMcu1_0xCFF08EF.VCU_DriveMCU_ReqSpd;
+//                    MDL_ISM_Handle.driveCmd.dischargeInverter_REQ = FALSE;
+                    break;
+                case MDL_CAR_MOTOR_MODE_ACTIVE_DISCHARGE:
+//                    MDL_ISM_Handle.driveCmd.dischargeInverter_REQ = TRUE;
+                        MDL_ISM_Handle.driveCmd.cmdDriveMode_MUX = FOC_driveMode_DISABLED;
+                    break;
+                default:
+                    MDL_ISM_Handle.driveCmd.cmdDriveMode_MUX = FOC_driveMode_DISABLED;
+                    break;
+            }
+
+            if(MDL_ISM_Handle.driveCmd.enableInverter_REQ == FALSE)
+            {
+                MDL_ISM_Handle.driveCmd.cmdDriveMode_MUX = FOC_driveMode_DISABLED;
+                MDL_ISM_Handle.driveCmd.cmdTorque = 0;
+                MDL_ISM_Handle.driveCmd.cmdSpeed = 0;
+//                MDL_ISM_Handle.driveCmd.dischargeInverter_REQ = FALSE;
+            }
+
+            ctrlIn.gear = tNmRxVcuDrvMcu1_0xCFF08EF.VCU_DriveMCU_GearSignal;
+            ctrlIn.handBrakeSignal = tNmRxVcuDrvMcu1_0xCFF08EF.VCU_DriveMCU_HParkHold;
+            ctrlIn.footBreakSignal = tNmRxVcuDrvMcu1_0xCFF08EF.VCU_DriveMCU_BrakeSignal;
+            ctrlIn.speedCmdFromVCU = MDL_ISM_Handle.driveCmd.cmdSpeed;
+
+        }
+        else
+        {
+            MDL_ISM_Handle.driveCmd.enableInverter_REQ = FALSE;
+            MDL_ISM_Handle.driveCmd.cmdDriveMode_MUX = FOC_driveMode_DISABLED;
+            MDL_ISM_Handle.driveCmd.cmdTorque = 0;
+            MDL_ISM_Handle.driveCmd.cmdSpeed = 0;
+            MDL_ISM_Handle.driveCmd.dischargeInverter_REQ = FALSE;
+        }
+
+        MDL_ISM_Handle.driveCmd.ControlSwitch = TRUE;
+        MDL_ISM_Handle.driveCmd.AngleAlign = FALSE;
+    }
+}
+
+/*********************************************************************************************************//**
+ * @brief Function used to check if the new BFI command will cause lockout.
+ *************************************************************************************************************
+ * @param  [in, out]    *handle - pointer to ISM's handle structure
+ * @return               TRUE if lockout will happen, FALSE otherwise.
+ *************************************************************************************************************
+ * @authors
+ * @date
+ *************************************************************************************************************/
+static boolean MDL_ISM_checkLockout(void)
+{
+    boolean lockout = FALSE;
+
+#if defined LockoutFunction
+    //只有在扭矩模式，才检测锁扭
+    if(MDL_ISM_Handle.driveCmd.MUX_0.PCU_LTS_cmdDriveMode_MUX == FOC_driveMode_TORQUE)
+    {
+        // If the motor is running and there is a request for sudden change of direction
+        if((MDL_ISM_mState == MDL_ISM_state_RUN) &&
+           (MDL_ISM_Handle.direction != MDL_ISM_Handle.driveCmd.MUX_1.PCU_LTS_cmdDirectionReference))
+        {
+            lockout = TRUE;  // If the torque command is negative check for the lockout
+        }
+        else if((float32)MDL_ISM_Handle.driveCmd.MUX_1.PCU_LTS_cmdTorque < 0.0f)
+        {
+            speed = FOC_getSpeed();
+            if((MDL_ISM_Handle.direction == (uint8_t) FOC_driveDir_FORWARD) && (speed < 0.0f))
+            {
+                lockout = TRUE;
+            }
+            else if((MDL_ISM_Handle.direction == (uint8_t) FOC_driveDir_REVERSE) && (speed > 0.0f))
+            {
+                lockout = TRUE;
+            }
+            else
+            {
+				;
+            }
+       }
+       else
+       {
+			;
+       }
+    }
+    else
+    {
+        lockout = FALSE;
+    }
+
+    // Update the last commanded direction
+	MDL_ISM_Handle.direction = MDL_ISM_Handle.driveCmd.MUX_0.PCU_LTS_cmdDirectionReference;
+
+#endif
+
+    lockout = FALSE;
+
+    return lockout;
+}
+
+/*********************************************************************************************************//**
+ * @brief Function used to handle ISM's START state.
+ *************************************************************************************************************
+ * @return No return value.
+ *************************************************************************************************************
+ * @authors
+ * @date
+ *************************************************************************************************************/
+#pragma CODE_SECTION(MDL_ISM_handleStart, ".TI.ramfunc");
+static void MDL_ISM_handleStart(void)
+{
+    // Check the SYSTEM FAULT
+    if(MDL_ISM_mSysFault == FALSE)
+    {
+        // Check ignition status to determine the next state
+        if(MDL_ISM_mIgnition != FALSE)
+        {
+            MDL_ISM_mState = MDL_ISM_state_WAIT;
+        }
+        else
+        {
+            // Just wait for the ignition status change
+        }
+    }
+    else
+    {
+        MDL_ISM_mErrors.event.B.sysFaultActive = TRUE;
+    }
+}
+
+/*********************************************************************************************************//**
+ * @brief Function used to handle ISM's WAIT state.
+ *************************************************************************************************************
+ * @param  [in, out]       *handle - pointer to ISM's handle structure
+ * @return No return value.
+ *************************************************************************************************************
+ * @authors
+ * @date
+ *************************************************************************************************************/
+#pragma CODE_SECTION(MDL_ISM_handleWait, ".TI.ramfunc");
+static void MDL_ISM_handleWait(void)
+{
+    boolean curr_calib_result;  
+    ERR_E  err_local;
+    static boolean start_flag = FALSE;  
+    static boolean start_finished_flag = FALSE;
+    static MDL_CAPS_MON_chargeStatus_E charge_finish_flag = MDL_CAPS_MON_chargeStatus_monitoring;
+    // 检测电流标定完成标志位
+    curr_calib_result  = FOC_calibration_check(FOC_calibrate_CURRENTS);
+    // 上高压检测
+    charge_finish_flag = MDL_CAPS_MON_monitorCapacitorsCharge(&err_local);
+    // 调试
+    charge_finish_flag = MDL_CAPS_MON_chargeStatus_success;
+    // 调试
+	curr_calib_result = TRUE;
+    //调试
+    //MDL_ISM_mIgnition = TRUE;
+	MDL_ISM_Handle.currCalib_result = curr_calib_result ;
+
+    // 检测系统故障
+    if(MDL_ISM_mSysFault == FALSE)
+    {
+        // 检测点火标志位
+        if(MDL_ISM_mIgnition != FALSE)
+        {
+            if(MDL_ISM_Handle.driveCmd.enableInverter_REQ == FALSE)
+            {
+                // 零飘计算成功
+                if(curr_calib_result == TRUE)
+                {
+                    // 电压检测
+                    if(charge_finish_flag == MDL_CAPS_MON_chargeStatus_success)
+                    {
+                    	MDL_ISM_mState = MDL_ISM_state_READY;
+                    }
+                    else
+                    {
+                    	;
+                    }
+
+                }
+                else
+                {
+                     //Just wait for the calibration to finish
+                }
+                // This should not happen - it will be treated as an ISM error event
+            }
+            else
+            {
+                MDL_ISM_mErrors.event.B.earlyEnable = TRUE;
+                early = 1;
+            }
+        }
+        else
+        {
+            // Wait for the IGNITION
+        }
+    }
+    else
+    {
+        MDL_ISM_mErrors.event.B.sysFaultActive = TRUE;
+    }
+}
+
+/*********************************************************************************************************//**
+ * @brief Function used to handle ISM's READY state.
+ *************************************************************************************************************
+ * @param  [in, out]       *handle - pointer to ISM's handle structure
+ * @return No return value.
+ *************************************************************************************************************
+ * @authors
+ * @date
+ *************************************************************************************************************/
+#pragma CODE_SECTION(MDL_ISM_handleReady, ".TI.ramfunc");
+static void MDL_ISM_handleReady(void)
+{
+    boolean lockout;
+
+    // 系统故障
+    if(MDL_ISM_mSysFault == FALSE)
+    {
+        // 检测点火状态
+        if(MDL_ISM_mIgnition != FALSE)
+        {
+            // 检测泄放状态
+            if(MDL_ISM_Handle.driveCmd.dischargeInverter_REQ != FALSE)
+            {
+                MDL_ISM_mState = MDL_ISM_state_DISCHARGE;
+            }
+            else if (MDL_ISM_Handle.driveCmd.enableInverter_REQ != FALSE)
+            {
+                lockout = MDL_ISM_checkLockout();
+
+                if(lockout == FALSE)
+                {
+                    MDL_ISM_mState = MDL_ISM_state_RUN;
+                }
+                else
+                {
+                    MDL_ISM_mState = MDL_ISM_state_LOCKOUT;
+                }
+            }
+            else
+            {
+				;
+            }
+        }
+        else
+        {
+			;
+        }
+    }
+    else
+    {
+        MDL_ISM_mErrors.event.B.sysFaultActive = TRUE;
+    }
+}
+
+/*********************************************************************************************************//**
+ * @brief Function used to handle ISM's SETUP state.
+ *************************************************************************************************************
+ * @return No return value.
+ *************************************************************************************************************
+ * @authors
+ * @date
+ *************************************************************************************************************/
+#pragma CODE_SECTION(MDL_ISM_handleSetup, ".TI.ramfunc");
+static void MDL_ISM_handleSetup(void)
+{
+    // Check the SYSTEM FAULT
+    if(MDL_ISM_mSysFault == FALSE)
+    {
+        /* Implement support for this! */
+    }
+    else
+    {
+        MDL_ISM_mErrors.event.B.sysFaultActive = TRUE;
+    }
+}
+
+/*********************************************************************************************************//**
+ * @brief Function used to handle ISM's RUN state.
+ *************************************************************************************************************
+ * @param  [in, out]       *handle - pointer to ISM's handle structure
+ * @return No return value.
+ *************************************************************************************************************
+ * @authors
+ * @date
+ *************************************************************************************************************/
+#pragma CODE_SECTION(MDL_ISM_handleRun, ".TI.ramfunc");
+sint16 spdDirection = -1;
+sint16 SpdNegFlag = 0;
+int piFlag[2] = {0,0};
+float32 spdCmd = 0;
+
+float SpeedStep10ms = 0.0f;
+static void MDL_ISM_handleRun(void)
+{
+    boolean         lockout;
+    FOC_driveCmd_S  driveCmd = { 0 };
+
+	sint32 SinTheta = 0;		// sin值
+	sint32 CosTheta = 0;		// cos值
+	//sint32 theta    = 0;		// 接收theta临时变量
+
+	//加入寻表table
+	sint16 table_index = 0;
+
+    //速度斜坡
+	sint32 speed_stepIn = 0;
+	static sint32 speed_stepOut = 0;
+	float32 	speedOut = 0.0f;
+	static float32 rpm_pi_A = 0.200f;
+    static float32 rpm_pi_B = 0.0015f;
+
+    //扭矩斜坡
+    sint16 torque_stepIn = 0;
+    static sint16 torque_stepOut = 0;
+
+    //电流斜坡
+    static sint16 Is_stepIn = 0;
+    static sint16 Is_stepOut = 0;
+
+    //角度斜坡
+    sint16 theta_stepIn = 0;
+    static sint16 theta_stepOut= 0;
+
+    //Id和Iq斜坡
+    sint16 id_stepIn = 0;
+    static sint16 id_stepOut = 0;
+
+    sint16 iq_stepIn = 0;
+    static sint16 iq_stepOut = 0;
+
+    //在状态机中进行转速控制
+    static uint16 spd_cnt = 0;
+    // 按实际调试给反馈转速
+    float32 speedFbk = FOC_mFeedback.speedToVCURpm;
+    static float32 trqout = 0.0f;
+    //扭矩斜坡
+    static sint16 trq_InSpdLoop = 0;
+    static sint16 trq_stepOutSpdLoop = 0;
+    static boolean enterAngleEstimateFlag = FALSE;
+
+    static float VCUSpdCmd = 0;
+    static float VCUSpdCmdZ20ms = 0;
+    static int VCUSpdCmdZ20msCnt = 0;
+    static int VCUSpdCmdDownFlag = 0;
+
+    // 检查系统故障
+    if(MDL_ISM_mSysFault == FALSE)
+    {
+        // 检查点火状态
+        if(MDL_ISM_mIgnition != FALSE)
+        {
+            // 检查使能信号
+            if(MDL_ISM_Handle.driveCmd.enableInverter_REQ != FALSE)
+            {
+                lockout = MDL_ISM_checkLockout();
+
+                if(lockout == FALSE)
+                {
+                    //控制管子开关，只要使能就开管，不受模式控制
+                    driveCmd.enable  = TRUE;
+
+                    //模式保护，转矩模式和转速模式禁止切换到标定模式，反之亦然
+                    if((FOC_mFeedback.mode == FOC_driveMode_TORQUE)||(FOC_mFeedback.mode == FOC_driveMode_SPEED))
+                    {
+                        if((MDL_ISM_Handle.driveCmd.cmdDriveMode_MUX == FOC_driveMode_CURRENT)||(MDL_ISM_Handle.driveCmd.cmdDriveMode_MUX == FOC_driveMode_AGING))
+                        {
+                            //维持原来模式
+                            driveCmd.mode = FOC_mFeedback.mode;
+                        }
+                        else
+                        {
+                            driveCmd.mode = MDL_ISM_Handle.driveCmd.cmdDriveMode_MUX;
+                        }
+                    }
+                    else if((FOC_mFeedback.mode == FOC_driveMode_CURRENT))
+                    {
+                        if((MDL_ISM_Handle.driveCmd.cmdDriveMode_MUX == FOC_driveMode_TORQUE)||
+                                (MDL_ISM_Handle.driveCmd.cmdDriveMode_MUX == FOC_driveMode_SPEED) ||
+                                (MDL_ISM_Handle.driveCmd.cmdDriveMode_MUX == FOC_driveMode_AGING))
+                        {
+                            //维持原来模式
+                            driveCmd.mode = FOC_mFeedback.mode;
+                        }
+                        else
+                        {
+                            driveCmd.mode = MDL_ISM_Handle.driveCmd.cmdDriveMode_MUX;
+                        }
+                    }
+                    else if((FOC_mFeedback.mode == FOC_driveMode_AGING))
+                    {
+                        if((MDL_ISM_Handle.driveCmd.cmdDriveMode_MUX == FOC_driveMode_TORQUE)||
+                                (MDL_ISM_Handle.driveCmd.cmdDriveMode_MUX == FOC_driveMode_SPEED) ||
+                                (MDL_ISM_Handle.driveCmd.cmdDriveMode_MUX == FOC_driveMode_CURRENT))
+                        {
+                            //维持原来模式
+                            driveCmd.mode = FOC_mFeedback.mode;
+                        }
+                        else
+                        {
+                            driveCmd.mode = MDL_ISM_Handle.driveCmd.cmdDriveMode_MUX;
+                        }
+                    }
+                    else
+                    {
+                        //如果当前模式为disable模式，可以切换到所有模式
+                        driveCmd.mode = MDL_ISM_Handle.driveCmd.cmdDriveMode_MUX;
+                    }
+
+                    /* ---------------------------- *
+                     *  根据模式，选择命令值进行赋值*
+                     * -----------------------------*/
+                    /*-----根据VCU限制扭矩---*/
+//                    MDL_ISM_torque_upLimit = tNmRxVcuDrvMcu3_0xCFF28EF.VCU_DriveMCU_MaxTorqLimit*10;
+//                    if (MDL_ISM_torque_upLimit >= CFG_MOTOR_T_MAX * TORQUE_PRECISION)
+//                    {
+//                        MDL_ISM_torque_upLimit = CFG_MOTOR_T_MAX * TORQUE_PRECISION;
+//                    }
+//
+//                    if (MDL_ISM_torque_upLimit <= 0)
+//                    {
+//                        MDL_ISM_torque_upLimit = 0;
+//                    }
+//
+//                    MDL_ISM_torque_underLimit = tNmRxVcuDrvMcu3_0xCFF28EF.VCU_DriveMCU_MinTorqLimit*10;
+//                    if (MDL_ISM_torque_underLimit <= (-(CFG_MOTOR_T_MAX * TORQUE_PRECISION)))
+//                    {
+//                        MDL_ISM_torque_underLimit = -(CFG_MOTOR_T_MAX * TORQUE_PRECISION);
+//                    }
+//
+//                    if (MDL_ISM_torque_underLimit >= 0)
+//                    {
+//                        MDL_ISM_torque_underLimit = 0;
+//                    }
+
+                    if(driveCmd.mode == FOC_driveMode_DISABLED)
+                    {
+                        // 传到FOC的指令
+                        driveCmd.torque    = 0.0f;
+                        driveCmd.speed     = 0.0f;
+                        driveCmd.iq        = 0.0f;  
+                        driveCmd.id        = 0.0f;  
+                        Is_stepOut 		   = 0;
+                        theta_stepOut      = 0;
+                        torque_stepOut     = 0;
+
+                        //在状态机中进行转速控制
+                        spd_cnt = 0;
+                        trqout = 0.0f;
+                        trq_InSpdLoop = 0;
+                        trq_stepOutSpdLoop = 0;
+                        speed_stepOut = 0;
+                        //初始化转速PI实体
+						PI_ctrlReset(&motorRPM_pi);
+
+                    }
+                    /*-------扭矩模式--------*/
+                    else if(driveCmd.mode == FOC_driveMode_TORQUE)
+                    {
+                        torque_stepIn = MDL_ISM_Handle.driveCmd.cmdTorque;
+						//调试输出全局变量
+                        torquecmd =(sint16) ((float32)torque_stepIn * CMD_TORQUE_FACTR_DIV);//1NM
+
+                        driveCmd.torqueDirectCmd = torque_stepIn;//0.1NM
+
+                        #if MDL_ANTI_SLIDE_SLOPE_ENABLE == TRUE
+                        // 防溜坡控制
+                        torque_stepIn = (sint16)MDL_ANTI_Slide_Slope_Handle();
+                        #endif
+
+                        if (FOC_mFeedback.speedToVCURpm > 5)
+                        {
+                            MDL_ISM_Handle.driveCmd.cmdDirectionReference = 0;
+                        }
+                        if (FOC_mFeedback.speedToVCURpm < -5)
+                        {
+                            MDL_ISM_Handle.driveCmd.cmdDirectionReference = 1;
+                        }
+
+                        driveCmd.direction = MDL_ISM_Handle.driveCmd.cmdDirectionReference;
+
+                        //when zero torque,give a offset toruqe but still have 0 torque which is very short 
+                        #if MDL_ISM_ZERO_TORQUE_TOOTH_OFFSET_ENABLE == TRUE
+                        // 电动发电直接切换，整车驱动模式下，设置零扭矩
+                        if((torque_stepIn < MDL_ISM_ZERO_TORQUE_TOOTH_OFFSET_THRESHOLD) && (torque_stepIn >= 0))
+                        {
+                            torque_stepIn = MDL_ISM_ZERO_TORQUE_TOOTH_OFFSET_THRESHOLD;
+                        }
+                        else if((torque_stepIn > -MDL_ISM_ZERO_TORQUE_TOOTH_OFFSET_THRESHOLD) && (torque_stepIn < 0))
+                        {
+                            torque_stepIn = -MDL_ISM_ZERO_TORQUE_TOOTH_OFFSET_THRESHOLD;
+                        }
+                        else
+                        {
+                            ;
+                        }
+                       #endif
+
+                       //variable torque step to reduce electric noise
+                       #if MDL_ISM_VARIABLE_STEP_ENABLE == TRUE
+                        float32 torque_limit;
+                        sint32 torque_limit_pos = CFG_MOTOR_T_MAX*10;
+                        sint32 torque_limit_neg = -CFG_MOTOR_T_MAX*10;
+                        uint16 torque_step = 1;
+                        uint16 torque_step_num = 100; 
+                        float32 torque_step_index_factor;
+                        uint32 torque_step_final = 1;
+                        uint16 torqueInAbs = 0;
+
+                        torque_limit = Get_MtrTrq_Lmt();
+                        torque_limit_pos = torque_limit *10;
+                        torque_limit_neg = -torque_limit *10;
+                        torque_step = torque_limit_pos/torque_step_num;
+                        torqueInAbs = torque_stepIn > 0 ? torque_stepIn : -torque_stepIn;
+                        if(torqueInAbs < torque_limit)
+                        {
+                            torque_step_index_factor = (torque_limit - torqueInAbs)/torque_limit;               //0~50
+                        }
+                        else
+                        {
+                            torque_step_index_factor = 0.0f;
+                        }
+
+                        torque_step_final = torque_step * torque_step_index_factor;
+                        if(torque_step_final < 1.0f)
+                        {
+                            torque_step_final = 1.0f;                                                           //²½³¤×îÐ¡Îª0.1nm
+                        }
+                        else if(torque_step_final > torque_step)
+                        {
+                            torque_step_final = torque_step;
+                        }
+                        else{;}
+
+                        torque_stepOut = MDL_ISM_ramp(torque_stepIn, torque_stepOut, torque_step_final,-CFG_MOTOR_T_MAX*10, CFG_MOTOR_T_MAX*10);
+
+                       #else 
+                        //斜坡+限幅    坡度300N.m/s    限幅200N.M*10
+                        torque_stepOut = MDL_ISM_ramp(torque_stepIn, torque_stepOut, MDL_ISM_torqueStep, MDL_ISM_torque_underLimit, MDL_ISM_torque_upLimit);
+                       #endif
+
+                        // 分辨率0.1
+                        driveCmd.torque = (float32)torque_stepOut * CMD_TORQUE_FACTR_DIV;
+
+                        //电流查表
+                        driveCmd.id = ((float32)Get_IdOut()) * 0.1;  //表格电流数据精度为0.1
+                        driveCmd.iq = ((float32)Get_IqOut()) * 0.1;
+                    }
+                     /*-------转速模式-------*/
+                    else if(driveCmd.mode == FOC_driveMode_SPEED)
+                    {
+                        //根据实际转速确定电机扭矩查表电动、馈电正负
+                        if (FOC_mFeedback.speedToVCURpm > 5)
+                        {
+                            SpdNegFlag = 0;
+                            MDL_ISM_Handle.driveCmd.cmdDirectionReference = 0;
+                        }
+                        else if (FOC_mFeedback.speedToVCURpm < -5)
+                        {
+                            SpdNegFlag = 1;
+                            MDL_ISM_Handle.driveCmd.cmdDirectionReference = 1;
+                        }
+                        driveCmd.direction = MDL_ISM_Handle.driveCmd.cmdDirectionReference;
+
+                        
+                        ctrlIn.speedFb = speedFbk;
+
+                        ctrlIn.SpdNegFlag = SpdNegFlag;
+
+
+                        float32 spdFbkAbs = speedFbk;
+                        if (spdFbkAbs < 0)
+                            spdFbkAbs = -spdFbkAbs;
+
+                        float32 KpLowSpd = ptMotPara->kpLoSpd;   //0.14
+                        float32 KiLowSpd = ptMotPara->KiLoSpd;
+
+                        float32 KpKiLowSpdTh = ptMotPara->kpKiLoSpdTh;
+                        float32 KpKiHiSpdTh = ptMotPara->kpKiHiSpdTh;
+
+                        float32 KpHiSpd = ptMotPara->kpHiSpd;    //0.08
+                        float32 KiHiSpd = ptMotPara->kiHiSpd;
+
+
+                        if (spdFbkAbs < KpKiLowSpdTh)
+                        {
+                            rpm_pi_A = KpLowSpd;
+                            rpm_pi_B = KiLowSpd;//0.0003
+                        }
+                        else if (spdFbkAbs > KpKiHiSpdTh)
+                        {
+                            rpm_pi_A = KpHiSpd;
+                            rpm_pi_B = KiHiSpd;//0.0002
+                        }
+                        else
+                        {
+                            rpm_pi_A = (spdFbkAbs - KpKiHiSpdTh)*(KpLowSpd - KpHiSpd)/(KpKiLowSpdTh - KpKiHiSpdTh) + KpHiSpd;
+                            rpm_pi_B = (spdFbkAbs - KpKiHiSpdTh)*(KiLowSpd - KiHiSpd)/(KpKiLowSpdTh - KpKiHiSpdTh) + KiHiSpd;
+                        }
+
+                        motorRPM_pi.A =  rpm_pi_A;
+                        motorRPM_pi.B =  rpm_pi_B;
+
+//                        motorRPM_pi.A =  0.3;
+//                        motorRPM_pi.B =  0.00043;
+
+                        ForkliftCtrl_ControlCycle(&motorRPM_pi, &mdl_ForkliftCtrl,&ctrlIn);
+
+                        
+
+						// trq_InSpdLoop = (sint16)(trqout * TORQUE_PRECISION);
+
+#if 0
+                        trq_stepOutSpdLoop = MDL_ISM_TorqueRamp(trq_InSpdLoop, trq_stepOutSpdLoop, MDL_ISM_trqStepSpdLoop, MDL_ISM_torque_underLimit, MDL_ISM_torque_upLimit);
+#endif
+
+#if 0
+                        // 电动发电直接切换，整车驱动模式下，设置零扭矩
+                        if((trq_InSpdLoop < MDL_ISM_ZERO_TORQUE_TOOTH_OFFSET_THRESHOLD) && (trq_InSpdLoop >= 0))
+                        {
+                            trq_InSpdLoop = MDL_ISM_ZERO_TORQUE_TOOTH_OFFSET_THRESHOLD;
+                        }
+                        else if((trq_InSpdLoop > -MDL_ISM_ZERO_TORQUE_TOOTH_OFFSET_THRESHOLD) && (trq_InSpdLoop < 0))
+                        {
+                            trq_InSpdLoop = -MDL_ISM_ZERO_TORQUE_TOOTH_OFFSET_THRESHOLD;
+                        }
+                        else
+                        {
+                            ;
+                        }
+                        trq_stepOutSpdLoop = MDL_ISM_ramp(trq_InSpdLoop, trq_stepOutSpdLoop, MDL_ISM_trqStepSpdLoop, MDL_ISM_torque_underLimit, MDL_ISM_torque_upLimit);
+
+#endif
+                        // driveCmd.torque = (float32)trq_stepOutSpdLoop * CMD_TORQUE_FACTR_DIV;
+                        driveCmd.torque = mdl_ForkliftCtrl.torqueOut;
+                        //电流查表
+                        driveCmd.id = ((float32)Get_IdOut()) * 0.1;  //表格电流数据精度为0.1
+                        driveCmd.iq = ((float32)Get_IqOut()) * 0.1;
+
+                    }
+                    /*----标定模式 Is Theat----*/
+                    else if(driveCmd.mode == FOC_driveMode_CURRENT)
+                    {
+                        //旋变零位粗标
+                        driveCmd.angleAlign = MDL_ISM_Handle.driveCmd.AngleAlign;
+
+                        //TODO:只在电流模式下加入弱磁模式
+                        driveCmd.fieldWeakenMode = MDL_ISM_Handle.driveCmd.cmdFieldWeakenMode;
+
+                        //为了函数MDL_ISM_ramp()统一处理，角度的datebase数据格式改为int16
+                        //-32768~32767 只取0-32767代表0-360度
+                        theta_stepIn = MDL_ISM_Handle.driveCmd.cmdTheta;
+
+                        //斜坡+限幅  thetaStep=IsStep*(32768/4)/650A=13   只取0-180度即16383
+                        theta_stepOut = MDL_ISM_ramp(theta_stepIn, theta_stepOut, MDL_ISM_thetaStep, MDL_ISM_theta_underLimit, MDL_ISM_theta_upLimit);
+
+                        //0-360对应0-32768，右移15位再左移12位，数据缩到0-4096
+                        table_index = theta_stepOut >> 3;
+
+                        SinTheta = CTRL_SIN_LUT_FIX_POINT_4096(table_index);
+                        CosTheta = CTRL_COS_LUT_FIC_POINT_4096(table_index);
+
+                        //调试
+                        //Is_stepIn = 100;
+                        //MDL_ISM_Handle.driveCmd.MUX_3.cmdIs = 1000;
+                        Is_stepIn = MDL_ISM_Handle.driveCmd.cmdIs;//ISÏÞ·ù 670A
+
+//                        if((Is_stepOut > 450) || (Is_stepOut < -450))
+//                        {
+//                            IsStep = 4;
+//                        }
+//                        else
+//                        {
+//                            IsStep = 8;
+//                        }
+
+                        //斜坡+限幅  坡度1000A/s
+                        Is_stepOut = MDL_ISM_ramp(Is_stepIn, Is_stepOut, MDL_ISM_isStep, MDL_ISM_is_underLimit, MDL_ISM_is_upLimit);
+                        // 调试
+                        //Is_stepOut = Is_stepIn;
+                        driveCmd.iq = (float32)((sint32)Is_stepOut * SinTheta >> 15);
+                        driveCmd.id = (float32)((sint32)Is_stepOut * CosTheta >> 15);
+
+                        driveCmd.iq = driveCmd.iq * 0.1; //精度0.1
+                        driveCmd.id = driveCmd.id * 0.1;
+
+                        driveCmd.direction = MDL_ISM_Handle.driveCmd.cmdDirectionReference;
+                        // 根据方向指令，来调控iq电流的正负
+                        if (driveCmd.direction == 1)
+                        {
+                            driveCmd.iq = -driveCmd.iq;
+                        }
+                        
+                        driveCmd.is = Is_stepOut;
+                        driveCmd.thetaCmd = theta_stepOut;
+
+                        if(driveCmd.angleAlign == FALSE)
+                        {
+                            if(driveCmd.id > 0)
+							{
+								driveCmd.id = -driveCmd.id;
+							}
+							else
+							{
+								;
+							}
+                        }
+                        else
+                        {
+							;
+                        }
+
+						#ifdef AUTO_ZERO_POINT_CAL_SPD_LOOP
+						if(driveCmd.angleAlign == TRUE)
+						{
+							MDL_ANGLE_CAL_SPD_LOOP_outPutCtrl_S * autoCalSpdLoopAngle;
+
+							autoCalSpdLoopAngle = MDL_ANGLE_Offset_SpdLoop();
+
+							driveCmd.id = autoCalSpdLoopAngle->is_ref_d;
+							driveCmd.iq = autoCalSpdLoopAngle->is_ref_q;
+
+							driveCmd.th_m_autoCalZero = autoCalSpdLoopAngle->th_m;
+							driveCmd.w_m_autoCalZero = autoCalSpdLoopAngle->w_m;
+							driveCmd.angleOffsetFlag = autoCalSpdLoopAngle->calibrateFinish;
+
+							enterAngleEstimateFlag = TRUE;
+							driveCmd.enterEstimateFlag = TRUE;
+						}
+						else
+						{
+							if(enterAngleEstimateFlag == TRUE)
+							{
+								driveCmd.id = 0.0f;
+								driveCmd.iq = 0.0f;
+							}
+							else
+							{;}
+						}
+						#endif
+
+						#ifdef AUTO_MOTOR_PARAMETER_CAL
+
+						#endif
+
+						#ifdef ENABLE_OPEN_LOOP
+                        temp_ctrl = MDL_TEST_IfOrVfCtrl();
+						#endif
+
+                    }
+                    /*----电感老化----*/
+                    else if(driveCmd.mode == FOC_driveMode_AGING)
+                    {
+                        Is_stepIn = MDL_ISM_Handle.driveCmd.cmdIs;//ISÏÞ·ù 670A
+
+                        //斜坡+限幅  坡度1000A/s
+                        Is_stepOut = MDL_ISM_ramp(Is_stepIn, Is_stepOut, MDL_ISM_isStep, MDL_ISM_is_underLimit, MDL_ISM_is_upLimit);
+
+                        driveCmd.iq = 0; //精度0.1
+                        driveCmd.id = (float)Is_stepOut * 0.1;
+
+                    }
+                    else
+                    {
+
+                    }
+                }
+                else
+                {
+                   MDL_ForkliftCtrl_Init();
+                   // 初始化转速PI实体
+                   PI_ctrlReset(&motorRPM_pi);
+                   speed_stepOut = 0;
+
+                    // 停止FOC和改变状态
+                    FOC_stop();
+                    MDL_ISM_mState = MDL_ISM_state_LOCKOUT;
+                }	//if(lockout == FALSE)
+            }
+            else
+            {
+                MDL_ForkliftCtrl_Init();
+                // 初始化转速PI实体
+                PI_ctrlReset(&motorRPM_pi);
+                speed_stepOut = 0;
+                // 停止FOC和改变状态
+                FOC_stop();
+                MDL_ISM_mState = MDL_ISM_state_READY;
+            }	//if(MDL_ISM_Handle.driveCmd.MUX_0.enableInverter_REQ != FALSE)
+        }
+        else
+        {
+            MDL_ISM_mErrors.event.B.ignitionSequence = TRUE;
+        }	//if(MDL_ISM_mIgnition != FALSE)
+    }
+    else
+    {
+        MDL_ISM_mErrors.event.B.sysFaultActive = TRUE;
+    }	//if(MDL_ISM_mSysFault == FALSE)
+
+    //状态切换或者发生错误时，指令清除
+    if((MDL_ISM_mErrors.event.R!= 0)||(MDL_ISM_mState != MDL_ISM_state_RUN)||\
+        MDL_ISM_Handle.driveCmd.enableInverter_REQ != TRUE)
+    {
+        // 错误状态下清掉所有指令
+        driveCmd = FOC_getClearDrvCmd();
+        Is_stepOut 		   = 0;
+        theta_stepOut      = 0;
+        speed_stepOut      = 0;
+        torque_stepOut     = 0;
+        // 初始化转速PI实体
+		PI_ctrlReset(&motorRPM_pi);
+
+		MDL_ForkliftCtrl_Init();
+    }
+    else
+    {
+    	;
+    }
+    //更新FOC指令
+    FOC_setCommand(driveCmd);  // 从最终状态更新指令
+}
+
+/*********************************************************************************************************//**
+ * @brief Function used to handle ISM's LOCKOUT state.
+ *************************************************************************************************************
+ * @return No return value.
+ *************************************************************************************************************
+ * @authors
+ * @date
+ *************************************************************************************************************/
+#pragma CODE_SECTION(MDL_ISM_handleLockout, ".TI.ramfunc");
+static void MDL_ISM_handleLockout(void)
+{
+    uint8 lockout;
+
+    // 检查系统故障
+    if(MDL_ISM_mSysFault == FALSE)
+    {
+        // 检查点火状态
+        if(MDL_ISM_mIgnition != FALSE)
+        {
+            if(MDL_ISM_Handle.driveCmd.enableInverter_REQ == FALSE)
+            {
+                lockout = MDL_ISM_checkLockout();
+
+                if(lockout == FALSE)
+                {
+                    MDL_ISM_mState = MDL_ISM_state_READY;
+                }
+                else
+                {
+                    // 保持状态
+                }
+            }
+            else if(MDL_ISM_Handle.driveCmd.dischargeInverter_REQ != FALSE)
+            {
+                MDL_ISM_mDischarge = TRUE;
+                MDL_ISM_mState     = MDL_ISM_state_DISCHARGE;
+
+            }
+            else
+            {
+				;
+            }
+
+        }
+        else
+        {
+            MDL_ISM_mErrors.event.B.ignitionSequence = TRUE;
+        }
+    }
+    else
+    {
+        MDL_ISM_mErrors.event.B.sysFaultActive = TRUE;
+    }
+}
+
+/*********************************************************************************************************//**
+ * @brief Function used to handle ISM's DISCHARGE state.
+ *************************************************************************************************************
+ * @return No return value.
+ *************************************************************************************************************
+ * @authors
+ * @date
+ *************************************************************************************************************/
+static void MDL_ISM_handleDischarge(void)
+{
+	MDL_CAPS_MON_dischargeStatus_E capsDischarged = MDL_CAPS_MON_dischargeStatus_monitoring;
+	ERR_E err_local = ERR_OK;
+
+    capsDischarged = MDL_CAPS_MON_monitorCapacitorsDischarge(&err_local);
+
+    // Check the SYSTEM FAULT
+    if(MDL_ISM_mSysFault == FALSE)
+    {
+        /* Implement support for capacitors discharge! */
+        if(capsDischarged == MDL_CAPS_MON_dischargeStatus_success)
+        {
+            // Check IGNITION status
+            // if(MDL_ISM_mIgnition == FALSE)
+            // {
+            //     MDL_ISM_mState = MDL_ISM_state_SHUT_DOWN;
+            // }
+            // else
+            // {
+            //     // Wait for IGNITION OFF
+            // }
+            MDL_ISM_mState = MDL_ISM_state_SHUT_DOWN;
+        }
+        else
+        {
+            //discarge not success but have a error
+            if(err_local!=ERR_OK)
+            {
+                if(err_local == ERR_VOLTAGE_DISCHARGE_VOLTAGE_TOO_LOW)
+                {
+                    MDL_ISM_mErrors.event.B.voltageDischargeVoltageTooLow = TRUE;
+                }
+                else if(err_local == ERR_VOLTAGE_DISCHARGE_OVER_TIME)
+                {
+                    MDL_ISM_mErrors.event.B.dischargeTimeOut = TRUE;
+                }
+                else if(err_local == ERR_VOLTAGE_DISCHARGE_FAILURE)
+                {
+                    MDL_ISM_mErrors.event.B.voltageDischargeFailure = TRUE;
+                }
+                else
+                {
+                    ;
+                }
+                
+            }
+        }
+    }
+    else
+    {
+        MDL_ISM_mErrors.event.B.sysFaultActive = TRUE;
+    }
+    MDL_ISM_capsDischarged = capsDischarged;
+}
+
+/*********************************************************************************************************//**
+ * @brief Function used to handle ISM's SHUT-DOWN state.
+ *************************************************************************************************************
+ * @return No return value.
+ *************************************************************************************************************
+ * @authors
+ * @date
+ *************************************************************************************************************/
+static void MDL_ISM_handleShutDown(void)
+{
+    //主动放电完成后
+    MDL_ISM_Handle.driveCmd.dischargeInverter_REQ = FALSE;
+
+    if(MDL_ISM_Handle.driveCmd.enableInverter_REQ == TRUE)
+    {
+        if (fabsf(FOC_mFeedback.speedToVCURpm) < 10.0f)
+        {
+            GATE_DRIVE_disable();
+            GATE_DRIVE_pwmOff();
+
+            MDL_CAPS_resetDischarge();
+
+            MDL_ISM_mState = MDL_ISM_state_READY;
+        }
+    }
+    else
+    {
+        // 休眠
+        powerUnlock();
+//        vcuFlag[1]++;
+    }
+}
+
+/*********************************************************************************************************//**
+ * @brief Function used to handle ISM's FAULT state.
+ *************************************************************************************************************
+ * @return No return value.
+ *************************************************************************************************************
+ * @authors
+ * @date
+ *************************************************************************************************************/
+#pragma CODE_SECTION(MDL_ISM_handleFault, ".TI.ramfunc");
+static void MDL_ISM_handleFault(void)
+{
+    if (tNmRxPcuBfiDrvErr0x014.msgUpd==1)
+    {
+    	tNmRxPcuBfiDrvErr0x014.msgUpd = 0;
+//        ismCmdRx.errClrCmd_m = CanIL_boGetPCU_BFI_allFault_clr_REQ();
+        MDL_ERRCTRL_clearAllFault();
+        FaultDiag_ClearAllFault();
+        //清除ISM故障
+        MDL_ISM_ClearErr();
+        MDL_ISM_mSysFault = FALSE;
+        //清除FOC的故障
+        FOC_clearError();
+        //清除旋变故障
+        BSP_RES_AD2S1210_clearAllFault();
+        //故障恢复到wait状态
+        MDL_ISM_mState = MDL_ISM_state_WAIT;
+
+//        MDL_ISM_Handle.errorClearCmd = 0;
+
+        //CanIL_vClrMsgDummy_014Indication();
+    }
+}
+
+/*********************************************************************************************************//**
+ * @brief Function used to handle ramp .
+ *************************************************************************************************************
+ * @return No return value.
+ *************************************************************************************************************
+ * @authors
+ * @date
+ *************************************************************************************************************/
+#pragma CODE_SECTION(MDL_ISM_ramp, ".TI.ramfunc");
+sint16 MDL_ISM_ramp(sint16 in, sint16 out, uint16 step, sint32 lowerLimit, sint32 uperLimit)
+{
+    if(in > uperLimit)
+    {
+        in = uperLimit;
+    }
+    else if(in < lowerLimit)
+    {
+        in = lowerLimit;
+    }
+    else
+    {
+
+    }
+
+    if (in >= out)//up
+    {
+        if((in - out) > step)
+        {
+            out += step;
+        }
+        else
+        {
+            out = in;
+        }
+    }
+    else//down
+    {
+        if((out - in) > step)
+        {
+            out -= step;
+        }
+        else
+        {
+            out = in;
+        }
+    }
+
+    if(out > uperLimit)
+    {
+        out = uperLimit;
+    }
+    else if(out < lowerLimit)
+    {
+        out = lowerLimit;
+    }
+    else
+    {
+
+    }
+
+    return out;
+}
+
+/*********************************************************************************************************//**
+ * @brief Function used to handle ramp .
+ *************************************************************************************************************
+ * @return No return value.
+ *************************************************************************************************************
+ * @authors
+ * @date
+ *************************************************************************************************************/
+#pragma CODE_SECTION(MDL_ISM_TorqueRamp, ".TI.ramfunc");
+uint16 stepTorque = 3;
+sint16 MDL_ISM_TorqueRamp(sint16 in, sint16 out, uint16 step, sint32 lowerLimit, sint32 uperLimit)
+{
+    static uint16 arrayState = 0;
+    static sint16 outLast = 0;
+    static uint16 downFlag = 0;
+    static uint16 upFlag = 0;
+    static uint16 stepTemp = 3;
+    float32 stepCoff = 0;
+    sint16 outAbs = 0;
+
+    stepTorque = stepTemp;
+//    switch (arrayState)
+//    {
+//    case 0://启动时
+//        stepTemp = 3;
+//        if ((in < -MDL_ISM_ZERO_TORQUE_TOOTH_OFFSET_THRESHOLD) || (in > MDL_ISM_ZERO_TORQUE_TOOTH_OFFSET_THRESHOLD))
+//        {
+//            arrayState = 1;
+//        }
+//        break;
+//
+//    case 1:
+//        stepTemp += 2;
+//        if (stepTemp > CFG_TORQUE_STEP_PER_MILSECOND)
+//        {
+//            stepTemp = CFG_TORQUE_STEP_PER_MILSECOND;
+//        }
+//        break;
+//    }
+    float32 spdAbs = FOC_mFeedback.speedToVCURpm;
+    if (spdAbs < 0)
+        spdAbs = -spdAbs;
+//    if (spdAbs > 600)
+//    {
+//        //向下
+//        if ((outLast >= MDL_ISM_ZERO_TORQUE_TOOTH_OFFSET_THRESHOLD)&&(out < MDL_ISM_ZERO_TORQUE_TOOTH_OFFSET_THRESHOLD))
+//        {
+//            downFlag = 1;
+//            upFlag = 0;
+//        }
+//
+//        //向上
+//        if ((outLast <= -MDL_ISM_ZERO_TORQUE_TOOTH_OFFSET_THRESHOLD)&&(out > -MDL_ISM_ZERO_TORQUE_TOOTH_OFFSET_THRESHOLD))
+//        {
+//            downFlag = 0;
+//            upFlag = 1;
+//        }
+//
+//        if ((downFlag == 1)||(upFlag == 1))
+//        {
+//            stepTemp -= 2;
+//            if (stepTemp < 3)
+//            {
+//                stepTemp = 3;
+//            }
+//        }
+//
+//        if (((downFlag == 1)&&(outLast >= 0)&&(out < 0)) ||
+//                ((upFlag == 1)&&(outLast <= 0)&&(out > 0)))
+//        {
+//            downFlag = 0;
+//            upFlag = 0;
+//
+//            stepTemp += 2;
+//            if (stepTemp > MDL_ISM_ZERO_TORQUE_TOOTH_OFFSET_THRESHOLD)
+//            {
+//                stepTemp = MDL_ISM_ZERO_TORQUE_TOOTH_OFFSET_THRESHOLD;
+//            }
+//        }
+
+        if ((out >= -MDL_ISM_ZERO_TORQUE_TOOTH_OFFSET_THRESHOLD) && (out <= MDL_ISM_ZERO_TORQUE_TOOTH_OFFSET_THRESHOLD))
+        {
+            outAbs = out;
+            if (outAbs < 0)
+                outAbs = -outAbs;
+
+            float k = (float32)outAbs/((float32)MDL_ISM_ZERO_TORQUE_TOOTH_OFFSET_THRESHOLD);
+            stepTemp = (uint16)(CFG_TORQUE_STEP_PER_MILSECOND * k);
+            if (stepTemp < 3)
+            {
+                stepTemp = 3;
+            }
+        }
+        else
+        {
+            stepTemp = CFG_TORQUE_STEP_PER_MILSECOND;
+        }
+//    }
+//    else if (spdAbs < 200)
+//    {
+//        stepTemp = 4;
+//        downFlag = 0;
+//        upFlag = 0;
+//    }
+
+    outLast = out;
+
+    if(in > uperLimit)
+    {
+        in = uperLimit;
+    }
+    else if(in < lowerLimit)
+    {
+        in = lowerLimit;
+    }
+    else
+    {
+
+    }
+
+    if (in >= out)//up
+    {
+        if((in - out) > stepTemp)
+        {
+            out += stepTemp;
+        }
+        else
+        {
+            out = in;
+        }
+    }
+    else//down
+    {
+        if((out - in) > stepTemp)
+        {
+            out -= stepTemp;
+        }
+        else
+        {
+            out = in;
+        }
+    }
+
+    if(out > uperLimit)
+    {
+        out = uperLimit;
+    }
+    else if(out < lowerLimit)
+    {
+        out = lowerLimit;
+    }
+    else
+    {
+
+    }
+
+    return out;
+}
+
+/*********************************************************************************************************//**
+ * @brief Function used to handle ramp .
+ *************************************************************************************************************
+ * @return No return value.
+ *************************************************************************************************************
+ * @authors
+ * @date
+ *************************************************************************************************************/
+sint32 MDL_ISM_ramp_32bit(sint32 in, sint32 out, uint32 step, sint32 lowerLimit, sint32 uperLimit)
+{
+    if(in > uperLimit)
+    {
+        in = uperLimit;
+    }
+    else if(in < lowerLimit)
+    {
+        in = lowerLimit;
+    }
+    else
+    {
+
+    }
+
+    if (in >= out)//up
+    {
+        if((in - out) > step)
+        {
+            out += step;
+        }
+        else
+        {
+            out = in;
+        }
+    }
+    else//down
+    {
+        if((out - in) > step)
+        {
+            out -= step;
+        }
+        else
+        {
+            out = in;
+        }
+    }
+
+    if(out > uperLimit)
+    {
+        out = uperLimit;
+    }
+    else if(out < lowerLimit)
+    {
+        out = lowerLimit;
+    }
+    else
+    {
+
+    }
+
+    return out;
+}
+
+/*********************************************************************************************************//**
+ * @brief Function used to handle ramp .
+ *************************************************************************************************************
+ * @return No return value.
+ *************************************************************************************************************
+ * @authors
+ * @date
+ *************************************************************************************************************/
+float32 MDL_ISM_ramp_float(float32 in, float32 out, float32 step, float32 lowerLimit, float32 uperLimit)
+{
+    if(in > uperLimit)
+    {
+        in = uperLimit;
+    }
+    else if(in < lowerLimit)
+    {
+        in = lowerLimit;
+    }
+    else
+    {
+
+    }
+
+    if((in - out) > step)    // IsIn  IsStepOut
+    {
+        out += step;
+    }
+    else if((out - in) > step)
+    {
+        out -= step;
+    }
+    else
+    {
+        out = in;
+    }
+
+    return out;
+}
+/*********************************************************************************************************//**
+ * @brief Function used to set MDL_ISM_mIgnition .
+ *************************************************************************************************************
+ * @return No return value.
+ *************************************************************************************************************
+ * @authors
+ * @date
+ *************************************************************************************************************/
+void MDL_ISM_setIgnition(boolean in)
+{
+    MDL_ISM_mIgnition = in;
+}
+
+/*********************************************************************************************************//**
+ * @brief Function used to get MDL_ISM_mIgnition .
+ *************************************************************************************************************
+ * @return No return value.
+ *************************************************************************************************************
+ * @authors
+ * @date
+ *************************************************************************************************************/
+MDL_CAPS_MON_dischargeStatus_E MDL_ISM_getDischargeSt(void)
+{
+    return MDL_ISM_capsDischarged;
+}
+
+/*************************************************************************************************************
+ *                                  END OF FILE                                                              *
+ *************************************************************************************************************/
